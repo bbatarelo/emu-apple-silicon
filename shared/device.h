@@ -17,6 +17,30 @@
 /* Creative Labs, who owned E-MU. Shared by the whole family. */
 #define EMU_VENDOR_ID 0x041e
 
+/* The 0404 USB exposes four-channel playback and capture alternate settings
+ * through 96 kHz (analogue and S/PDIF stereo pairs). Its 176.4/192 kHz
+ * alternates are stereo. Other products conservatively remain stereo until
+ * their topology has been verified. */
+#define EMU_PRODUCT_ID_0404_USB       0x3f04u
+#define EMU_0404_CHANNELS             4u
+#define EMU_0404_MAX_4CH_RATE         96000u
+
+static inline uint8_t emu_playback_channels_for_product(uint16_t product_id,
+                                                         uint32_t sample_rate)
+{
+    return product_id == EMU_PRODUCT_ID_0404_USB &&
+           sample_rate <= EMU_0404_MAX_4CH_RATE
+         ? EMU_0404_CHANNELS : 2u;
+}
+
+static inline uint8_t emu_input_channels_for_product(uint16_t product_id,
+                                                      uint32_t sample_rate)
+{
+    return product_id == EMU_PRODUCT_ID_0404_USB &&
+           sample_rate <= EMU_0404_MAX_4CH_RATE
+         ? EMU_0404_CHANNELS : 2u;
+}
+
 typedef struct {
     uint16_t    product_id;
     const char* name;
