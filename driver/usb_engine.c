@@ -440,7 +440,10 @@ struct Engine {
      * and exact: the fractional rates cannot be checked against a truncated
      * integer. Also the centre of the band a feedback value must land in. */
     uint32_t fb_nominal_q16;
-    uint32_t bytes_per_frame;
+    uint32_t bytes_per_frame;          /* playback bytes per frame */
+    uint32_t input_bytes_per_frame;    /* capture bytes per frame */
+    _Atomic uint32_t playback_channels;
+    _Atomic uint32_t input_channels;
     uint32_t entries_per_ms;
     uint32_t entries_per_request;
     uint32_t nominal_frames;
@@ -789,6 +792,8 @@ EmuEngine* emu_engine_create(uint16_t product_id, uint64_t location_id)
     atomic_init(&e->stopping, false);
     atomic_init(&e->faulted, false);
     atomic_init(&e->output_gain, 1.0f);
+    atomic_init(&e->playback_channels, EMU_RING_CHANNELS);
+    atomic_init(&e->input_channels, EMU_RING_CHANNELS);
     atomic_init(&e->bind_gate, BIND_GATE_CLOSED);
     e->start_state = ENGINE_IDLE;
     e->requested_rate = 48000;
@@ -894,9 +899,11 @@ static void bind_publish(Engine* e, size_t idx, uint8_t* buffer, uint64_t start,
  */
 static bool write_output_bind(Engine* e, const float* src, uint32_t count, uint64_t pos)
 {
-    uint32_t bpf  = atomic_load_explicit(&e->bind_bpf, memory_order_relaxed);
-    float    gain = atomic_load_explicit(&e->output_gain, memory_order_relaxed);
-    if (bpf == 0) return false;
+    uint32_t bpf = atomic_load_explicit(&e->bind_bpf, memory_order_relaxed);
+    uint32_t channels =
+        atomic_load_explicit(&e->playback_channels, memory_order_relaxed);
+    float gain = atomic_load_explicit(&e->output_gain, memory_order_relaxed);
+    if (bpf == 0 || !channels || channels > EMU_RING_MAX_CHANNELS) return false;
 
     uint64_t played = atomic_load_explicit(&e->frames_played, memory_order_relaxed);
     if (pos + count > played) {
@@ -948,7 +955,7 @@ static bool write_output_bind(Engine* e, const float* src, uint32_t count, uint6
         if (n > count - done) n = count - done;
 
         emu_pack_s24(buffer + (size_t)(frame - start) * bpf,
-                     src + (size_t)done * EMU_RING_CHANNELS, n, EMU_RING_CHANNELS, gain);
+                     src + (size_t)done * channels, n, channels, gain);
 
         /* Recycled under us: the bytes just written belong to a slice of the
          * timeline this request no longer carries. This is diagnostics only:
@@ -1119,14 +1126,21 @@ void emu_engine_set_output_gain(EmuEngine* e, float gain)
 
 void emu_engine_read_input(EmuEngine* e, float* frames, uint32_t count, uint64_t sample_pos)
 {
-    if (!e) { memset(frames, 0, (size_t)count * EMU_RING_CHANNELS * sizeof(float)); return; }
+    uint32_t channels = e
+        ? atomic_load_explicit(&e->input_channels, memory_order_relaxed)
+        : EMU_RING_CHANNELS;
+
+    if (!channels || channels > EMU_RING_MAX_CHANNELS) {
+        channels = EMU_RING_CHANNELS;
+    }
+
     /* e->with_input, not in_intf: this runs on the IO thread and must not follow
      * engine pointers the engine thread owns. Nothing writes the ring in this
      * mode, so reading it would only count underruns. */
-    if (atomic_load_explicit(&e->running, memory_order_relaxed) && e->with_input) {
-        emu_ring_read_f32(e->in_ring, sample_pos, frames, count, EMU_RING_CHANNELS);
+    if (e && atomic_load_explicit(&e->running, memory_order_relaxed) && e->with_input) {
+        emu_ring_read_f32(e->in_ring, sample_pos, frames, count, channels);
     } else {
-        memset(frames, 0, (size_t)count * EMU_RING_CHANNELS * sizeof(float));
+        memset(frames, 0, (size_t)count * channels * sizeof(float));
     }
 }
 
@@ -1680,7 +1694,9 @@ static void reschedule(Engine* e)
      * stale immediately and would report a rebuild on every call. */
     if (e->in_intf && e->next_in_frame < start) {
         uint64_t gap = frames_in_ms(e, start - e->next_in_frame);
-        emu_ring_write_silence(e->in_ring, e->in_cursor, (uint32_t)gap, EMU_RING_CHANNELS);
+        uint32_t channels =
+            atomic_load_explicit(&e->input_channels, memory_order_relaxed);
+        emu_ring_write_silence(e->in_ring, e->in_cursor, (uint32_t)gap, channels);
         e->in_cursor += gap;
         atomic_fetch_add_explicit(&e->frames_captured, gap, memory_order_relaxed);
         e->next_in_frame = start;
@@ -1738,7 +1754,7 @@ static void capture_complete(void* refcon, IOReturn result, void* arg0)
         const IOUSBLowLatencyIsocFrame* f = &req->frames[i];
         uint32_t frames = 0;
         if (emu_frame_ok(f->frStatus)) {
-            frames = emu_frames_in_packet(f->frActCount, e->bytes_per_frame);
+            frames = emu_frames_in_packet(f->frActCount, e->input_bytes_per_frame);
         } else if (!atomic_load_explicit(&e->stopping, memory_order_relaxed)) {
             atomic_fetch_add_explicit(&e->usb_errors, 1, memory_order_relaxed);
         }
@@ -1758,9 +1774,12 @@ static void capture_complete(void* refcon, IOReturn result, void* arg0)
              * is zero wherever the byte count already divides, which is every
              * rate up to 96 kHz. The read stays inside the packet either way:
              * lead + frames x bytes_per_frame is frActCount exactly. */
-            uint32_t lead = f->frActCount % e->bytes_per_frame;
+            uint32_t channels =
+                atomic_load_explicit(&e->input_channels, memory_order_relaxed);
+            uint32_t lead = f->frActCount % e->input_bytes_per_frame;
             emu_ring_write_s24(e->in_ring, e->in_cursor,
-                               (const uint8_t*)req->buffer + offset + lead, frames, EMU_RING_CHANNELS);
+                               (const uint8_t*)req->buffer + offset + lead,
+                               frames, channels);
         } else {
             /* Nothing usable for this interval: an error, or one of the empty
              * packets the device sends while its ADC spins up (a couple at
@@ -1772,7 +1791,9 @@ static void capture_complete(void* refcon, IOReturn result, void* arg0)
              * One pop draws the nominal instead, which is within a frame of
              * what the measurement would have said. */
             frames = e->nominal_frames;
-            emu_ring_write_silence(e->in_ring, e->in_cursor, frames, EMU_RING_CHANNELS);
+            uint32_t channels =
+                atomic_load_explicit(&e->input_channels, memory_order_relaxed);
+            emu_ring_write_silence(e->in_ring, e->in_cursor, frames, channels);
             if (!atomic_load_explicit(&e->stopping, memory_order_relaxed))
                 atomic_fetch_add_explicit(&e->empty_capture, 1, memory_order_relaxed);
         }
@@ -1978,19 +1999,16 @@ static bool set_clock_rate(Engine* e, const EmuDeviceModel* model, uint32_t hz)
 }
 
 static bool select_alt(IOUSBInterfaceInterface500** intf, const EmuDeviceModel* model,
-                       uint8_t interface_number, uint32_t rate,
-                       const EmuAltSetting** chosen_out)
+                       uint8_t interface_number, uint8_t required_channels,
+                       uint32_t rate, const EmuAltSetting** chosen_out)
 {
     const EmuAltSetting* chosen = NULL;
     for (uint16_t i = 0; i < model->num_alt_settings; i++) {
         const EmuAltSetting* a = &model->alt_settings[i];
         if (a->interface_number != interface_number || a->data_endpoint == 0) continue;
         if (a->sample_rate != rate) continue;
-        /* The ring and the published stream format are stereo, so an alt
-         * setting with any other channel count would be decoded at the wrong
-         * stride. The 0404 USB offers four-channel alts at every rate it
-         * offers stereo ones, which makes the rate alone ambiguous. */
-        if (a->channels != EMU_RING_CHANNELS) continue;
+        /* Playback and capture may have independent channel layouts. */
+        if (a->channels != required_channels) continue;
         if (!chosen || a->interval > chosen->interval) chosen = a;
     }
     if (!chosen) return false;
@@ -2364,8 +2382,12 @@ static SessionEnd stream_session(Engine* e, bool announced)
     /* Interface 2 stays at alternate setting 0 when it is not opened: no
      * bandwidth reserved for it, and no IN transaction on the bus. */
     const EmuAltSetting *out_alt = NULL, *in_alt = NULL;
-    if (!select_alt(e->out_intf, &model, 1, e->requested_rate, &out_alt)) ENGINE_FAIL("no playback alt setting for this rate");
-    if (e->in_intf && !select_alt(e->in_intf, &model, 2, e->requested_rate, &in_alt)) {
+    if (!select_alt(e->out_intf, &model, 1, EMU_RING_CHANNELS,
+                    e->requested_rate, &out_alt)) {
+        ENGINE_FAIL("no playback alt setting for this rate/channel layout");
+    }
+    if (e->in_intf && !select_alt(e->in_intf, &model, 2, EMU_RING_CHANNELS,
+                                  e->requested_rate, &in_alt)) {
         ENGINE_FAIL("setup step near line 2050");
     }
 
@@ -2388,6 +2410,16 @@ static SessionEnd stream_session(Engine* e, bool announced)
 
     e->bytes_per_frame = out_alt->channels * out_alt->subframe_size;
     if (e->bytes_per_frame == 0) e->bytes_per_frame = 6;
+
+    e->input_bytes_per_frame = in_alt
+        ? in_alt->channels * in_alt->subframe_size : 0;
+
+    atomic_store_explicit(&e->playback_channels,
+                          out_alt->channels, memory_order_relaxed);
+    atomic_store_explicit(&e->input_channels,
+                          in_alt ? in_alt->channels : EMU_RING_CHANNELS,
+                          memory_order_relaxed);
+
     /* The direct path's whole map, besides the per-request ranges: a
      * request's byte layout is linear in this. */
     atomic_store_explicit(&e->bind_bpf, e->bytes_per_frame, memory_order_relaxed);
