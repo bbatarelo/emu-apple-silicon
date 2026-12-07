@@ -736,11 +736,19 @@ static void add_boundary_books(struct Engine* e, EmuShared* shm, EmuEngineStats*
 void emu_engine_read_input(EmuEngine* e, float* frames, uint32_t count, uint64_t sample_pos)
 {
     EmuShared* shm = e ? atomic_load_explicit(&e->shm, memory_order_relaxed) : NULL;
+    uint32_t channels = shm
+                      ? atomic_load_explicit(&shm->input_channels, memory_order_relaxed)
+                      : EMU_RING_CHANNELS;
+
+    if (!channels || channels > EMU_RING_MAX_CHANNELS) {
+        channels = EMU_RING_CHANNELS;
+    }
+
     if (shm && atomic_load_explicit(&e->running, memory_order_relaxed)
             && atomic_load_explicit(&e->with_input, memory_order_relaxed)) {
-        emu_ring_read_f32(&shm->capture, sample_pos, frames, count, EMU_RING_CHANNELS);
+        emu_ring_read_f32(&shm->capture, sample_pos, frames, count, channels);
     } else {
-        memset(frames, 0, (size_t)count * EMU_RING_CHANNELS * sizeof(float));
+        memset(frames, 0, (size_t)count * channels * sizeof(float));
     }
 }
 
