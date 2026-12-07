@@ -738,7 +738,7 @@ void emu_engine_read_input(EmuEngine* e, float* frames, uint32_t count, uint64_t
     EmuShared* shm = e ? atomic_load_explicit(&e->shm, memory_order_relaxed) : NULL;
     if (shm && atomic_load_explicit(&e->running, memory_order_relaxed)
             && atomic_load_explicit(&e->with_input, memory_order_relaxed)) {
-        emu_ring_read_f32(&shm->capture, sample_pos, frames, count);
+        emu_ring_read_f32(&shm->capture, sample_pos, frames, count, EMU_RING_CHANNELS);
     } else {
         memset(frames, 0, (size_t)count * EMU_RING_CHANNELS * sizeof(float));
     }

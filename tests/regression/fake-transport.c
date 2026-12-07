@@ -205,7 +205,7 @@ static void* device_thread(void* arg)
             if (run > EMU_RING_FRAMES - slot) run = EMU_RING_FRAMES - slot;
             if (run > 64) run = 64;
             uint8_t* packet = &e->store[(size_t)slot * BYTES_PER_FRAME];
-            if (e->with_input) emu_ring_write_s24(e->ring, frame, packet, run);
+            if (e->with_input) emu_ring_write_s24(e->ring, frame, packet, run, EMU_RING_CHANNELS);
             /* Transmitted: what goes out the next time round is silence
              * unless someone writes it again. */
             memcpy(packet, kSilence, (size_t)run * BYTES_PER_FRAME);
@@ -357,7 +357,7 @@ void emu_engine_write_output(EmuEngine* e, const float* frames, uint32_t count, 
         if (frame < played) { atomic_fetch_add(&e->late, 1); continue; }
         if (frame - played >= EMU_RING_FRAMES) { atomic_fetch_add(&e->ahead, 1); continue; }
         emu_pack_s24(&e->store[(size_t)(frame & EMU_RING_MASK) * BYTES_PER_FRAME],
-                     frames + (size_t)i * 2, 1, gain);
+                     frames + (size_t)i * 2, 1, EMU_RING_CHANNELS, gain);
         atomic_fetch_add(&e->bound, 1);
     }
     if (sample_pos + count > atomic_load(&e->frontier)) atomic_store(&e->frontier, sample_pos + count);

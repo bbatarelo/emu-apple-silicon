@@ -948,7 +948,7 @@ static bool write_output_bind(Engine* e, const float* src, uint32_t count, uint6
         if (n > count - done) n = count - done;
 
         emu_pack_s24(buffer + (size_t)(frame - start) * bpf,
-                     src + (size_t)done * EMU_RING_CHANNELS, n, gain);
+                     src + (size_t)done * EMU_RING_CHANNELS, n, EMU_RING_CHANNELS, gain);
 
         /* Recycled under us: the bytes just written belong to a slice of the
          * timeline this request no longer carries. This is diagnostics only:
@@ -1124,7 +1124,7 @@ void emu_engine_read_input(EmuEngine* e, float* frames, uint32_t count, uint64_t
      * engine pointers the engine thread owns. Nothing writes the ring in this
      * mode, so reading it would only count underruns. */
     if (atomic_load_explicit(&e->running, memory_order_relaxed) && e->with_input) {
-        emu_ring_read_f32(e->in_ring, sample_pos, frames, count);
+        emu_ring_read_f32(e->in_ring, sample_pos, frames, count, EMU_RING_CHANNELS);
     } else {
         memset(frames, 0, (size_t)count * EMU_RING_CHANNELS * sizeof(float));
     }
@@ -1680,7 +1680,7 @@ static void reschedule(Engine* e)
      * stale immediately and would report a rebuild on every call. */
     if (e->in_intf && e->next_in_frame < start) {
         uint64_t gap = frames_in_ms(e, start - e->next_in_frame);
-        emu_ring_write_silence(e->in_ring, e->in_cursor, (uint32_t)gap);
+        emu_ring_write_silence(e->in_ring, e->in_cursor, (uint32_t)gap, EMU_RING_CHANNELS);
         e->in_cursor += gap;
         atomic_fetch_add_explicit(&e->frames_captured, gap, memory_order_relaxed);
         e->next_in_frame = start;
@@ -1760,7 +1760,7 @@ static void capture_complete(void* refcon, IOReturn result, void* arg0)
              * lead + frames x bytes_per_frame is frActCount exactly. */
             uint32_t lead = f->frActCount % e->bytes_per_frame;
             emu_ring_write_s24(e->in_ring, e->in_cursor,
-                               (const uint8_t*)req->buffer + offset + lead, frames);
+                               (const uint8_t*)req->buffer + offset + lead, frames, EMU_RING_CHANNELS);
         } else {
             /* Nothing usable for this interval: an error, or one of the empty
              * packets the device sends while its ADC spins up (a couple at
@@ -1772,7 +1772,7 @@ static void capture_complete(void* refcon, IOReturn result, void* arg0)
              * One pop draws the nominal instead, which is within a frame of
              * what the measurement would have said. */
             frames = e->nominal_frames;
-            emu_ring_write_silence(e->in_ring, e->in_cursor, frames);
+            emu_ring_write_silence(e->in_ring, e->in_cursor, frames, EMU_RING_CHANNELS);
             if (!atomic_load_explicit(&e->stopping, memory_order_relaxed))
                 atomic_fetch_add_explicit(&e->empty_capture, 1, memory_order_relaxed);
         }
