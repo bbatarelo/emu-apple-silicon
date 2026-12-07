@@ -551,7 +551,12 @@ static OSStatus loop_proc(AudioObjectID device, const AudioTimeStamp* now,
     }
 
     if (have_out) {
-        unsigned frames = output->mBuffers[0].mDataByteSize / (CHANNELS * sizeof(float));
+        /* CHANNELS is the pair this tool generates and analyses. The Core
+         * Audio stream may be wider, as on the 0404 through 96 kHz. */
+        unsigned out_ch = output->mBuffers[0].mNumberChannels;
+        if (out_ch == 0) out_ch = CHANNELS;
+        unsigned frames =
+            output->mBuffers[0].mDataByteSize / (out_ch * sizeof(float));
         float* dst = (float*)output->mBuffers[0].mData;
         if (frames < loop->frames_min) loop->frames_min = frames;
         if (frames > loop->frames_max) loop->frames_max = frames;
@@ -563,20 +568,27 @@ static OSStatus loop_proc(AudioObjectID device, const AudioTimeStamp* now,
         }
         loop->next_out = outputTime->mSampleTime + frames;
 
+        /* Silence every stream channel first. The generated stereo pair goes
+         * into channels 1-2; wider channels remain silent. */
+        memset(dst, 0, (size_t)frames * out_ch * sizeof(float));
+
         double position = outputTime->mSampleTime - loop->out_origin;
         if (position >= 0.0) {
             uint64_t at = (uint64_t)(position + 0.5);
             for (unsigned i = 0; i < frames; i++) {
                 uint64_t p = at + i;
-                bool inside = p < loop->plan_frames;
-                dst[i * CHANNELS + 0] = inside ? loop->plan[p * CHANNELS + 0] : 0.0f;
-                dst[i * CHANNELS + 1] = inside ? loop->plan[p * CHANNELS + 1] : 0.0f;
+                if (p < loop->plan_frames) {
+                    dst[(size_t)i * out_ch + 0] =
+                        loop->plan[p * CHANNELS + 0];
+                    if (out_ch > 1) {
+                        dst[(size_t)i * out_ch + 1] =
+                            loop->plan[p * CHANNELS + 1];
+                    }
+                }
             }
             uint64_t reached = at + frames;
             if (reached > loop->plan_frames) reached = loop->plan_frames;
             atomic_store_explicit(&loop->consumed, reached, memory_order_relaxed);
-        } else {
-            memset(dst, 0, (size_t)frames * CHANNELS * sizeof(float));
         }
     }
 
