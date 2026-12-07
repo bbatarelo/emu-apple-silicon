@@ -37,7 +37,7 @@
 #include "../../shared/usb_util.h"
 
 #define START_LEAD_MS 4
-#define BYTES_PER_FRAME 6
+#define MAX_BYTES_PER_FRAME (EMU_RING_MAX_CHANNELS * 3u)
 
 struct Engine {
     uint16_t product;
@@ -50,6 +50,10 @@ struct Engine {
     _Atomic bool running;
     _Atomic bool stop;
     uint32_t     rate;
+    uint32_t     playback_channels;
+    uint32_t     input_channels;
+    uint32_t     playback_bytes_per_frame;
+    uint32_t     input_bytes_per_frame;
     bool         with_input;
 
     _Atomic uint32_t gain_bits;
@@ -58,7 +62,7 @@ struct Engine {
     void*  failed_context;
 
     /* Playback as the device will see it: packed, indexed by frame. */
-    uint8_t          store[EMU_RING_FRAMES * BYTES_PER_FRAME];
+    uint8_t          store[EMU_RING_FRAMES * MAX_BYTES_PER_FRAME];
     _Atomic uint64_t frontier;          /* first frame the writer has not reached */
     _Atomic uint64_t played;
     _Atomic uint32_t books_seq;
@@ -186,7 +190,7 @@ static void* device_thread(void* arg)
     uint64_t t0 = e->tl_host;                   /* bus time of sample 0 */
     uint64_t played = 0;
     uint32_t acc = 0;
-    static const uint8_t kSilence[64 * BYTES_PER_FRAME];
+    static const uint8_t kSilence[64 * MAX_BYTES_PER_FRAME];
 
     for (uint64_t ms = 1; !atomic_load(&e->stop); ms++) {
         mach_wait_until(t0 + ms * ms_ticks());
@@ -204,11 +208,21 @@ static void* device_thread(void* arg)
             uint32_t run = n - done;
             if (run > EMU_RING_FRAMES - slot) run = EMU_RING_FRAMES - slot;
             if (run > 64) run = 64;
-            uint8_t* packet = &e->store[(size_t)slot * BYTES_PER_FRAME];
-            if (e->with_input) emu_ring_write_s24(e->ring, frame, packet, run, EMU_RING_CHANNELS);
-            /* Transmitted: what goes out the next time round is silence
-             * unless someone writes it again. */
-            memcpy(packet, kSilence, (size_t)run * BYTES_PER_FRAME);
+            for (uint32_t i = 0; i < run; i++) {
+                uint32_t frame_slot =
+                    (uint32_t)((frame + i) & EMU_RING_MASK);
+                uint8_t* packet =
+                    &e->store[(size_t)frame_slot * MAX_BYTES_PER_FRAME];
+
+                if (e->with_input) {
+                    emu_ring_write_s24(e->ring, frame + i, packet, 1,
+                                       e->input_channels);
+                }
+
+                /* Transmitted: what goes out the next time round is silence
+                 * unless someone writes it again. */
+                memcpy(packet, kSilence, e->playback_bytes_per_frame);
+            }
             done += run;
         }
         if (frontier != 0 && played + n > frontier) {
@@ -272,6 +286,12 @@ bool emu_engine_start(EmuEngine* e, uint32_t sample_rate, uint32_t output_safety
     atomic_compare_exchange_strong(&e->fault, &expected, EMU_FAULT_NONE);
 
     e->rate = sample_rate;
+    e->playback_channels =
+        emu_playback_channels_for_product(e->product, sample_rate);
+    e->input_channels =
+        emu_input_channels_for_product(e->product, sample_rate);
+    e->playback_bytes_per_frame = e->playback_channels * 3u;
+    e->input_bytes_per_frame = e->input_channels * 3u;
     e->with_input = with_input;
     memset(e->store, 0, sizeof e->store);
     emu_ring_reset(e->ring);
@@ -356,8 +376,12 @@ void emu_engine_write_output(EmuEngine* e, const float* frames, uint32_t count, 
         uint64_t frame = sample_pos + i;
         if (frame < played) { atomic_fetch_add(&e->late, 1); continue; }
         if (frame - played >= EMU_RING_FRAMES) { atomic_fetch_add(&e->ahead, 1); continue; }
-        emu_pack_s24(&e->store[(size_t)(frame & EMU_RING_MASK) * BYTES_PER_FRAME],
-                     frames + (size_t)i * 2, 1, EMU_RING_CHANNELS, gain);
+        emu_pack_s24(
+            &e->store[(size_t)(frame & EMU_RING_MASK) * MAX_BYTES_PER_FRAME],
+            frames + (size_t)i * e->playback_channels,
+            1,
+            e->playback_channels,
+            gain);
         atomic_fetch_add(&e->bound, 1);
     }
     if (sample_pos + count > atomic_load(&e->frontier)) atomic_store(&e->frontier, sample_pos + count);

@@ -617,6 +617,16 @@ bool emu_engine_start(EmuEngine* e, uint32_t sample_rate, uint32_t output_safety
     bool ok = ensure_open(e);
     if (ok) {
         EmuShared* shm = atomic_load(&e->shm);
+        uint32_t playback_channels =
+            emu_playback_channels_for_product(e->product, sample_rate);
+        uint32_t input_channels =
+            emu_input_channels_for_product(e->product, sample_rate);
+
+        atomic_store_explicit(&shm->playback_channels,
+                              playback_channels, memory_order_relaxed);
+        atomic_store_explicit(&shm->input_channels,
+                              input_channels, memory_order_relaxed);
+
         uint64_t generation = atomic_fetch_add(&shm->generation, 1) + 1;
         atomic_store(&e->with_input, with_input);
 

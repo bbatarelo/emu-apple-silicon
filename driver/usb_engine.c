@@ -2382,13 +2382,20 @@ static SessionEnd stream_session(Engine* e, bool announced)
     /* Interface 2 stays at alternate setting 0 when it is not opened: no
      * bandwidth reserved for it, and no IN transaction on the bus. */
     const EmuAltSetting *out_alt = NULL, *in_alt = NULL;
-    if (!select_alt(e->out_intf, &model, 1, EMU_RING_CHANNELS,
+    uint8_t playback_channels =
+        emu_playback_channels_for_product(e->identity->product_id,
+                                          e->requested_rate);
+    uint8_t input_channels =
+        emu_input_channels_for_product(e->identity->product_id,
+                                       e->requested_rate);
+
+    if (!select_alt(e->out_intf, &model, 1, playback_channels,
                     e->requested_rate, &out_alt)) {
         ENGINE_FAIL("no playback alt setting for this rate/channel layout");
     }
-    if (e->in_intf && !select_alt(e->in_intf, &model, 2, EMU_RING_CHANNELS,
+    if (e->in_intf && !select_alt(e->in_intf, &model, 2, input_channels,
                                   e->requested_rate, &in_alt)) {
-        ENGINE_FAIL("setup step near line 2050");
+        ENGINE_FAIL("no capture alt setting for this rate/channel layout");
     }
 
     if (!emu_find_isoc_pipe(e->out_intf, kUSBOut, &e->out_pipe, &e->out_max)) {
@@ -2415,10 +2422,9 @@ static SessionEnd stream_session(Engine* e, bool announced)
         ? in_alt->channels * in_alt->subframe_size : 0;
 
     atomic_store_explicit(&e->playback_channels,
-                          out_alt->channels, memory_order_relaxed);
+                          playback_channels, memory_order_relaxed);
     atomic_store_explicit(&e->input_channels,
-                          in_alt ? in_alt->channels : EMU_RING_CHANNELS,
-                          memory_order_relaxed);
+                          input_channels, memory_order_relaxed);
 
     /* The direct path's whole map, besides the per-request ranges: a
      * request's byte layout is linear in this. */
