@@ -83,18 +83,32 @@ device object 7
 == rates, Tracker Pre
   rate | latency in/out | safety in/out (frames)
   host: configuration change requested object=2 action=44100
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
    44100 | 146 / 108 | 220 / 176
   host: configuration change requested object=2 action=48000
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
    48000 | 154 / 116 | 240 / 192
   host: configuration change requested object=2 action=88200
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
    88200 | 239 / 201 | 441 / 352
   host: configuration change requested object=2 action=96000
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
    96000 | 256 / 218 | 480 / 384
   host: configuration change requested object=2 action=176400
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
   176400 | 426 / 388 | 882 / 705
   host: configuration change requested object=2 action=192000
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
   192000 | 459 / 421 | 960 / 768
   host: configuration change requested object=2 action=48000
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
 == output safety offset 'emuS', Tracker Pre
   host: changed object=2 saft/outp emuS/glob
   asked 1000 us: output safety 192 frames at 48000
@@ -108,28 +122,37 @@ device object 7
   host: changed object=2 stm#/glob stm#/inpt ownd/glob
   host: changed object=3 sact/glob
   host: configuration change requested object=2 action=48000
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
   off: streams input: (none)
   off: owned global: 4 5 6
   host: changed object=2 stm#/glob stm#/inpt ownd/glob
   host: changed object=3 sact/glob
   host: configuration change requested object=2 action=48000
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
   auto at 48000: streams input: 3
   host: changed object=2 stm#/glob stm#/inpt ownd/glob
   host: changed object=3 sact/glob
   host: configuration change requested object=2 action=176400
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
   auto at 176400: streams input: (none)
   host: changed object=2 stm#/glob stm#/inpt ownd/glob
   host: changed object=3 sact/glob
   host: configuration change requested object=2 action=48000
+  host: changed object=3 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=4 sfmt/glob pft /glob sfma/glob pfta/glob
 == input mode on the 0404, slot 1
-  host: changed object=2 stm#/glob stm#/inpt ownd/glob
-  host: changed object=3 sact/glob
+  host: changed object=7 stm#/glob stm#/inpt ownd/glob
+  host: changed object=8 sact/glob
   host: configuration change requested object=7 action=48000
+  host: changed object=9 sfmt/glob pft /glob sfma/glob pfta/glob
   0404 streams input: (none)
   Tracker Pre streams input: 3
-  host: changed object=2 stm#/glob stm#/inpt ownd/glob
-  host: changed object=3 sact/glob
+  host: changed object=7 stm#/glob stm#/inpt ownd/glob
+  host: changed object=8 sact/glob
   host: configuration change requested object=7 action=48000
+  host: changed object=8 sfmt/glob pft /glob sfma/glob pfta/glob
+  host: changed object=9 sfmt/glob pft /glob sfma/glob pfta/glob
 == clock source, fault and reset, Tracker Pre
   clock source: host
   engine: fault product=3f0a mode=3

@@ -1,6 +1,6 @@
 /*
- * Timeline-indexed circular buffer of interleaved stereo Float32 frames: the
- * join between the capture stream and Core Audio.
+ * Timeline-indexed circular buffer of interleaved Float32 capture frames (up
+ * to four channels): the join between the capture stream and Core Audio.
  *
  * Its defining property is that it is *not* a FIFO. Both sides address it by
  * absolute frame index on the device's sample timeline,
@@ -41,10 +41,11 @@
 
 #define EMU_RING_FRAMES   32768u          /* ~680 ms at 48 kHz, ~170 ms at 192 */
 #define EMU_RING_MASK     (EMU_RING_FRAMES - 1u)
-#define EMU_RING_CHANNELS 2u
+#define EMU_RING_MAX_CHANNELS 4u
+#define EMU_RING_CHANNELS     2u
 
 typedef struct EmuRing {
-    float data[EMU_RING_FRAMES * EMU_RING_CHANNELS];
+    float data[EMU_RING_FRAMES * EMU_RING_MAX_CHANNELS];
     /* First frame index the producer has not yet written. */
     _Atomic uint64_t frontier;
     /* First frame index the consumer has not yet read, for depth diagnostics. */
@@ -95,16 +96,18 @@ static inline void emu_ring_advance_frontier(EmuRing* ring, uint64_t end)
 /* Producer, 24-bit packed little-endian in: the capture stream, at the
  * engine's capture cursor. */
 static inline void emu_ring_write_s24(EmuRing* ring, uint64_t pos,
-                                      const uint8_t* src, uint32_t count)
+                                      const uint8_t* src, uint32_t count,
+                                      uint32_t channels)
 {
+    if (!channels || channels > EMU_RING_MAX_CHANNELS) return;
     if (!emu_ring_pos_ok(ring, pos)) {
         atomic_fetch_add_explicit(&ring->discarded, count, memory_order_relaxed);
         return;
     }
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t slot = (uint32_t)((pos + i) & EMU_RING_MASK) * EMU_RING_CHANNELS;
-        for (uint32_t ch = 0; ch < EMU_RING_CHANNELS; ch++) {
-            const uint8_t* p = src + (i * EMU_RING_CHANNELS + ch) * 3;
+        uint32_t slot = (uint32_t)((pos + i) & EMU_RING_MASK) * EMU_RING_MAX_CHANNELS;
+        for (uint32_t ch = 0; ch < channels; ch++) {
+            const uint8_t* p = src + ((size_t)i * channels + ch) * 3;
             /* Sign-extend 24 bits into 32 before scaling. */
             int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
             if (v & 0x800000) v |= (int32_t)0xff000000;
@@ -118,8 +121,10 @@ static inline void emu_ring_write_s24(EmuRing* ring, uint64_t pos,
  * errored or empty packet. Written as zeros rather than skipped so the input
  * keeps its place on the timeline and the slot cannot hand back the previous
  * lap: the erase head only runs while something is reading. */
-static inline void emu_ring_write_silence(EmuRing* ring, uint64_t pos, uint32_t count)
+static inline void emu_ring_write_silence(EmuRing* ring, uint64_t pos,
+                                          uint32_t count, uint32_t channels)
 {
+    if (!channels || channels > EMU_RING_MAX_CHANNELS) return;
     if (!emu_ring_pos_ok(ring, pos)) {
         atomic_fetch_add_explicit(&ring->discarded, count, memory_order_relaxed);
         return;
@@ -128,9 +133,8 @@ static inline void emu_ring_write_silence(EmuRing* ring, uint64_t pos, uint32_t 
      * by the full count. */
     uint32_t n = count > EMU_RING_FRAMES ? EMU_RING_FRAMES : count;
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t slot = (uint32_t)((pos + i) & EMU_RING_MASK) * EMU_RING_CHANNELS;
-        ring->data[slot]     = 0.0f;
-        ring->data[slot + 1] = 0.0f;
+        uint32_t slot = (uint32_t)((pos + i) & EMU_RING_MASK) * EMU_RING_MAX_CHANNELS;
+        for (uint32_t ch = 0; ch < channels; ch++) ring->data[slot + ch] = 0.0f;
     }
     emu_ring_advance_frontier(ring, pos + count);
 }
@@ -153,15 +157,19 @@ static inline void emu_ring_count_missing(EmuRing* ring, uint64_t pos, uint32_t 
 /* Consumer, Float32 out: Core Audio's ReadInput, at the cycle's sample time.
  * Read slots are zeroed behind the erase head. */
 static inline void emu_ring_read_f32(EmuRing* ring, uint64_t pos,
-                                     float* dst, uint32_t count)
+                                     float* dst, uint32_t count, uint32_t channels)
 {
+    if (!channels || channels > EMU_RING_MAX_CHANNELS) {
+        memset(dst, 0, (size_t)count * channels * sizeof(float));
+        return;
+    }
     emu_ring_count_missing(ring, pos, count);
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t slot = (uint32_t)((pos + i) & EMU_RING_MASK) * EMU_RING_CHANNELS;
-        dst[i * EMU_RING_CHANNELS]     = ring->data[slot];
-        dst[i * EMU_RING_CHANNELS + 1] = ring->data[slot + 1];
-        ring->data[slot]     = 0.0f;
-        ring->data[slot + 1] = 0.0f;
+        uint32_t slot = (uint32_t)((pos + i) & EMU_RING_MASK) * EMU_RING_MAX_CHANNELS;
+        for (uint32_t ch = 0; ch < channels; ch++) {
+            dst[(size_t)i * channels + ch] = ring->data[slot + ch];
+            ring->data[slot + ch] = 0.0f;
+        }
     }
     atomic_store_explicit(&ring->consumed, pos + count, memory_order_release);
 }
@@ -178,13 +186,13 @@ static inline void emu_pack_sample_s24(uint8_t* p, float sample)
     p[2] = (uint8_t)((v >> 16) & 0xff);
 }
 
-/* Interleaved Float32 stereo straight to packed 24-bit, with gain and
- * clipping: the output path, where Core Audio's own mix buffer is the source
- * and a submitted USB request's buffer is the destination. Converted in place
- * rather than through a staging buffer, on Core Audio's IO thread. */
-static inline void emu_pack_s24(uint8_t* dst, const float* src, uint32_t count, float gain)
+/* Interleaved Float32 samples to packed 24-bit, with gain and clipping.
+ * The channel count belongs to the playback stream; it is deliberately
+ * independent of the capture ring's runtime channel count. */
+static inline void emu_pack_s24(uint8_t* dst, const float* src, uint32_t count,
+                                uint32_t channels, float gain)
 {
-    for (uint32_t i = 0; i < count * EMU_RING_CHANNELS; i++) {
+    for (uint32_t i = 0; i < count * channels; i++) {
         emu_pack_sample_s24(dst + i * 3, src[i] * gain);
     }
 }

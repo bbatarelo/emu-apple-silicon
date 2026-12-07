@@ -205,10 +205,11 @@ static void* pump_thread(void* arg)
             atomic_thread_fence(memory_order_release);
             /* The frames are this record's until emu_shared_done: the HAL
              * does not write where they are, however far ahead it gets. */
+            uint32_t channels = atomic_load_explicit(&s->playback_channels, memory_order_relaxed);
             uint32_t slot  = (uint32_t)(r.at & EMU_RING_MASK);
             uint32_t first = EMU_RING_FRAMES - slot;
             if (first > r.count) first = r.count;
-            emu_engine_write_output(e, &s->play[(size_t)slot * EMU_RING_CHANNELS], first, r.pos);
+            emu_engine_write_output(e, &s->play[(size_t)slot * channels], first, r.pos);
             if (first < r.count)
                 emu_engine_write_output(e, &s->play[0], r.count - first, r.pos + first);
             emu_shared_done(s, &r);
@@ -329,6 +330,19 @@ static const char* unit_start(Unit* u, uint64_t generation, uint64_t rate, uint6
      * from a session that has since been replaced. */
     if (atomic_load_explicit(&u->shm->generation, memory_order_acquire) != generation)
         return "stale generation";
+
+    uint32_t expected_playback =
+        emu_playback_channels_for_product(u->product, (uint32_t)rate);
+    uint32_t expected_input =
+        emu_input_channels_for_product(u->product, (uint32_t)rate);
+
+    if (atomic_load_explicit(&u->shm->playback_channels,
+                             memory_order_relaxed) != expected_playback ||
+        atomic_load_explicit(&u->shm->input_channels,
+                             memory_order_relaxed) != expected_input) {
+        return "channel layout mismatch";
+    }
+
     unit_stop(u);
 
     EmuShared* s = u->shm;

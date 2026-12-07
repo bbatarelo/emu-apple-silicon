@@ -284,6 +284,7 @@ struct Device {
     EmuEngine* engine;
     _Atomic bool deviceAlive;
     Float64 sampleRate;
+    _Atomic UInt32 inputChannels;
     /* Who is doing IO here. See the note above StartIO for what Core Audio
      * actually sends, which is not one start and one stop per client.
      *
@@ -330,6 +331,11 @@ struct Device {
     UInt64 timelineSeed;
     UInt64 periodCount;
 };
+
+static UInt32 input_channels_for_device(const Device* dev)
+{
+    return atomic_load_explicit(&dev->inputChannels, memory_order_relaxed);
+}
 
 static Device   gDevices[EMU_MAX_DEVICES];
 static unsigned gDeviceCount;
@@ -546,18 +552,27 @@ static void push_gain_to_engine(Device* dev)
     emu_engine_set_output_gain(dev->engine, dev->muted ? 0.0f : volume_scalar_to_gain(dev->volumeScalar));
 }
 
-static void fill_stream_format(Device* dev, AudioStreamBasicDescription* format)
+static void fill_stream_format(Device* dev, DeviceRole stream_role,
+                               Float64 sample_rate,
+                               AudioStreamBasicDescription* format)
 {
+    const UInt32 channels = stream_role == kRole_StreamInput
+        ? emu_input_channels_for_product(dev->unitProductID,
+                                         (uint32_t)sample_rate)
+        : emu_playback_channels_for_product(dev->unitProductID,
+                                            (uint32_t)sample_rate);
+    const UInt32 bytes_per_frame = channels * BYTES_PER_CHANNEL;
+
     memset(format, 0, sizeof(*format));
-    format->mSampleRate       = dev->sampleRate;
+    format->mSampleRate       = sample_rate;
     format->mFormatID         = kAudioFormatLinearPCM;
     format->mFormatFlags      = kAudioFormatFlagIsFloat
                               | kAudioFormatFlagsNativeEndian
                               | kAudioFormatFlagIsPacked;
-    format->mBytesPerPacket   = BYTES_PER_FRAME;
+    format->mBytesPerPacket   = bytes_per_frame;
     format->mFramesPerPacket  = 1;
-    format->mBytesPerFrame    = BYTES_PER_FRAME;
-    format->mChannelsPerFrame = CHANNELS;
+    format->mBytesPerFrame    = bytes_per_frame;
+    format->mChannelsPerFrame = channels;
     format->mBitsPerChannel   = BYTES_PER_CHANNEL * 8;
 }
 
@@ -687,6 +702,8 @@ static void device_adopt(Device* dev, unsigned index, const EmuUnit* unit)
 
     dev->sampleRate     = 48000.0;
     dev->policyRate     = 48000.0;
+    atomic_init(&dev->inputChannels,
+                emu_input_channels_for_product(dev->unitProductID, 48000));
     dev->inputActive    = true;
     dev->outputActive   = true;
     dev->inputMode      = kInputMode_On;
@@ -951,13 +968,9 @@ static Boolean input_wanted_locked(Device* dev)
  * the device gains or loses its input channels with it, and nothing
  * re-queries a device on its own. Never call with gStateMutex held -- the host
  * may call back in. */
-static void notify_input_visibility_changed(void)
+static void notify_input_visibility_changed(Device* dev)
 {
-    /* Stage 3: these fire from the hot-plug observer and the input-mode
-     * setter, neither of which names a device yet. With several published
-     * they have to notify each one, not just the first. */
-    Device* dev = &gDevices[0];
-    if (!gHost) return;
+    if (!gHost || !dev) return;
     AudioObjectPropertyAddress device[] = {
         { kAudioDevicePropertyStreams,
           kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
@@ -973,6 +986,28 @@ static void notify_input_visibility_changed(void)
         kAudioObjectPropertyElementMain
     };
     gHost->PropertiesChanged(gHost, device_object(dev, kRole_StreamInput), 1, &active);
+}
+
+static void notify_stream_formats_changed(Device* dev, DeviceRole role_)
+{
+    if (!gHost || !dev) return;
+
+    AudioObjectPropertyAddress formats[] = {
+        { kAudioStreamPropertyVirtualFormat,
+          kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioStreamPropertyPhysicalFormat,
+          kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioStreamPropertyAvailableVirtualFormats,
+          kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioStreamPropertyAvailablePhysicalFormats,
+          kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+    };
+
+    gHost->PropertiesChanged(
+        gHost,
+        device_object(dev, role_),
+        (UInt32)(sizeof formats / sizeof formats[0]),
+        formats);
 }
 
 /* Rate changes arrive as a configuration change so Core Audio can quiesce IO
@@ -1000,6 +1035,10 @@ static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d,
     Boolean was = input_wanted_locked(dev);
     dev->sampleRate = rate;
     dev->policyRate = rate;   /* for a change the HAL originated, not our setter */
+    atomic_store_explicit(
+        &dev->inputChannels,
+        emu_input_channels_for_product(dev->unitProductID, (uint32_t)rate),
+        memory_order_relaxed);
     dev->anchorHostTime = 0;   /* the timeline restarts with the rate */
     dev->periodCount = 0;
     dev->timelineSeed++;
@@ -1010,7 +1049,9 @@ static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d,
     /* Under `auto` the rate decides the input direction, so crossing 176.4 kHz
      * changes whether the input stream is running. Nothing re-queries a stream
      * on its own. */
-    if (was != now) notify_input_visibility_changed();
+    if (was != now) notify_input_visibility_changed(dev);
+    if (now) notify_stream_formats_changed(dev, kRole_StreamInput);
+    notify_stream_formats_changed(dev, kRole_StreamOutput);
 
     EMU_LOG("sample rate changed to %{public}.0f Hz, capture %{public}s",
             rate, now ? "on" : "off");
@@ -1220,8 +1261,10 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
         address->mSelector == kAudioDevicePropertyNominalSampleRate) {
         *settable = true;
     }
-    if (((dev && role_ == kRole_StreamInput) || (dev && role_ == kRole_StreamOutput)) &&
-        address->mSelector == kAudioStreamPropertyIsActive) {
+    if (((dev && role_ == kRole_StreamInput) ||
+         (dev && role_ == kRole_StreamOutput)) &&
+        (address->mSelector == kAudioStreamPropertyIsActive ||
+         address->mSelector == kAudioStreamPropertyPhysicalFormat)) {
         *settable = true;
     }
     if ((dev && role_ == kRole_VolumeOutput) &&
@@ -1831,7 +1874,13 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
                 if (dataSize < sizeof(AudioStreamBasicDescription)) {
                     return kAudioHardwareBadPropertySizeError;
                 }
-                fill_stream_format(dev, (AudioStreamBasicDescription*)outData);
+                Float64 current_rate;
+                pthread_mutex_lock(&gStateMutex);
+                current_rate = dev->sampleRate;
+                pthread_mutex_unlock(&gStateMutex);
+
+                fill_stream_format(dev, role_, current_rate,
+                                   (AudioStreamBasicDescription*)outData);
                 *outSize = sizeof(AudioStreamBasicDescription);
                 return kAudioHardwareNoError;
             }
@@ -1842,8 +1891,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
                 UInt32 capacity = dataSize / sizeof(AudioStreamRangedDescription);
                 UInt32 n = 0;
                 for (size_t i = 0; i < NUM_RATES && n < capacity; i++, n++) {
-                    fill_stream_format(dev, &formats[n].mFormat);
-                    formats[n].mFormat.mSampleRate = kSupportedRates[i];
+                    fill_stream_format(dev, role_, kSupportedRates[i],
+                                       &formats[n].mFormat);
                     formats[n].mSampleRateRange.mMinimum = kSupportedRates[i];
                     formats[n].mSampleRateRange.mMaximum = kSupportedRates[i];
                 }
@@ -1954,7 +2003,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
             dev->policyRate = requested;
             Boolean now = input_wanted_locked(dev);
             pthread_mutex_unlock(&gStateMutex);
-            if (was != now) notify_input_visibility_changed();
+            if (was != now) notify_input_visibility_changed(dev);
 
             /* Ask the host to quiesce IO and call back into
              * PerformDeviceConfigurationChange, rather than switching underneath
@@ -1976,6 +2025,59 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
         if ((dev && role_ == kRole_StreamInput)) dev->inputActive = active;
         else                                  dev->outputActive = active;
         pthread_mutex_unlock(&gStateMutex);
+        return kAudioHardwareNoError;
+    }
+
+    if (((dev && role_ == kRole_StreamInput) ||
+         (dev && role_ == kRole_StreamOutput)) &&
+        address->mSelector == kAudioStreamPropertyPhysicalFormat) {
+        if (dataSize != sizeof(AudioStreamBasicDescription)) {
+            return kAudioHardwareBadPropertySizeError;
+        }
+
+        AudioStreamBasicDescription requested_format;
+        memcpy(&requested_format, data, sizeof requested_format);
+
+        Boolean known = false;
+        for (size_t i = 0; i < NUM_RATES; i++) {
+            if (kSupportedRates[i] == requested_format.mSampleRate) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) return kAudioHardwareUnsupportedOperationError;
+
+        AudioStreamBasicDescription expected;
+        fill_stream_format(dev, role_, requested_format.mSampleRate, &expected);
+
+        if (requested_format.mFormatID != expected.mFormatID ||
+            requested_format.mFormatFlags != expected.mFormatFlags ||
+            requested_format.mChannelsPerFrame != expected.mChannelsPerFrame ||
+            requested_format.mBitsPerChannel != expected.mBitsPerChannel ||
+            requested_format.mBytesPerFrame != expected.mBytesPerFrame ||
+            requested_format.mBytesPerPacket != expected.mBytesPerPacket ||
+            requested_format.mFramesPerPacket != expected.mFramesPerPacket) {
+            return kAudioHardwareUnsupportedOperationError;
+        }
+
+        Float64 requested = requested_format.mSampleRate;
+
+        pthread_mutex_lock(&gStateMutex);
+        Boolean was = input_wanted_locked(dev);
+        dev->policyRate = requested;
+        Boolean now = input_wanted_locked(dev);
+        pthread_mutex_unlock(&gStateMutex);
+
+        if (was != now) notify_input_visibility_changed(dev);
+
+        if (gHost) {
+            gHost->RequestDeviceConfigurationChange(
+                gHost,
+                device_object(dev, kRole_Device),
+                (UInt64)requested,
+                NULL);
+        }
+
         return kAudioHardwareNoError;
     }
 
@@ -2135,7 +2237,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
         pthread_mutex_unlock(&gStateMutex);
 
         if (was != now) {
-            notify_input_visibility_changed();
+            notify_input_visibility_changed(dev);
             /* Claiming or releasing an interface cannot happen underneath a
              * running stream: it rebuilds the schedule, which is a dropout on
              * the output side -- the side this mode exists to protect. Ask the
@@ -2561,7 +2663,9 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID id,
         if (pos >= 0.0) {
             emu_engine_read_input(dev->engine, (float*)mainBuffer, frameCount, (uint64_t)(pos + 0.5));
         } else {
-            memset(mainBuffer, 0, (size_t)frameCount * CHANNELS * sizeof(float));
+            memset(mainBuffer, 0,
+                   (size_t)frameCount * input_channels_for_device(dev) *
+                   sizeof(float));
         }
     } else if (operation == kAudioServerPlugInIOOperationWriteMix && mainBuffer) {
         Float64 pos = cycle ? cycle->mOutputTime.mSampleTime : -1.0;

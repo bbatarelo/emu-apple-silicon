@@ -617,6 +617,16 @@ bool emu_engine_start(EmuEngine* e, uint32_t sample_rate, uint32_t output_safety
     bool ok = ensure_open(e);
     if (ok) {
         EmuShared* shm = atomic_load(&e->shm);
+        uint32_t playback_channels =
+            emu_playback_channels_for_product(e->product, sample_rate);
+        uint32_t input_channels =
+            emu_input_channels_for_product(e->product, sample_rate);
+
+        atomic_store_explicit(&shm->playback_channels,
+                              playback_channels, memory_order_relaxed);
+        atomic_store_explicit(&shm->input_channels,
+                              input_channels, memory_order_relaxed);
+
         uint64_t generation = atomic_fetch_add(&shm->generation, 1) + 1;
         atomic_store(&e->with_input, with_input);
 
@@ -736,11 +746,19 @@ static void add_boundary_books(struct Engine* e, EmuShared* shm, EmuEngineStats*
 void emu_engine_read_input(EmuEngine* e, float* frames, uint32_t count, uint64_t sample_pos)
 {
     EmuShared* shm = e ? atomic_load_explicit(&e->shm, memory_order_relaxed) : NULL;
+    uint32_t channels = shm
+                      ? atomic_load_explicit(&shm->input_channels, memory_order_relaxed)
+                      : EMU_RING_CHANNELS;
+
+    if (!channels || channels > EMU_RING_MAX_CHANNELS) {
+        channels = EMU_RING_CHANNELS;
+    }
+
     if (shm && atomic_load_explicit(&e->running, memory_order_relaxed)
             && atomic_load_explicit(&e->with_input, memory_order_relaxed)) {
-        emu_ring_read_f32(&shm->capture, sample_pos, frames, count);
+        emu_ring_read_f32(&shm->capture, sample_pos, frames, count, channels);
     } else {
-        memset(frames, 0, (size_t)count * EMU_RING_CHANNELS * sizeof(float));
+        memset(frames, 0, (size_t)count * channels * sizeof(float));
     }
 }
 

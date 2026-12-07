@@ -267,7 +267,19 @@ static void* io_thread(void* arg)
     double ticks_per_frame = ticks_per_second() / r->rate;
     uint32_t out_safety = u32(r->dev, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput);
     uint32_t in_safety  = u32(r->dev, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput);
-    float out[4096 * 2], in[4096 * 2];
+
+    Device* io_dev = device_for_object(r->dev, NULL);
+    uint32_t channels = io_dev
+        ? emu_playback_channels_for_product(io_dev->unitProductID,
+                                            (uint32_t)r->rate)
+        : EMU_RING_CHANNELS;
+
+    if (!channels || channels > EMU_RING_MAX_CHANNELS) {
+        channels = EMU_RING_CHANNELS;
+    }
+
+    float out[4096 * EMU_RING_MAX_CHANNELS];
+    float in[4096 * EMU_RING_MAX_CHANNELS];
     AudioServerPlugInIOCycleInfo cycle;
     memset(&cycle, 0, sizeof cycle);
 
@@ -287,8 +299,10 @@ static void* io_thread(void* arg)
 
         uint64_t out_pos = f + out_safety + r->buffer;
         for (uint32_t i = 0; i < r->buffer; i++) {
-            out[i * 2]     = pattern(out_pos + i, 0, r->salt);
-            out[i * 2 + 1] = pattern(out_pos + i, 1, r->salt);
+            for (uint32_t ch = 0; ch < channels; ch++) {
+                out[(size_t)i * channels + ch] =
+                    pattern(out_pos + i, ch, r->salt);
+            }
         }
         cycle.mOutputTime.mSampleTime = (Float64)out_pos;
         gEMUInterface.DoIOOperation(D, r->dev, r->dev + kRole_StreamOutput, 0,
@@ -301,15 +315,27 @@ static void* io_thread(void* arg)
                                         kAudioServerPlugInIOOperationReadInput, r->buffer, &cycle, in, NULL);
             for (uint32_t i = 0; i < r->buffer; i++) {
                 uint64_t frame = in_pos + i;
-                float l = in[i * 2], rr = in[i * 2 + 1];
+                bool exact = true;
+                bool silent = true;
+
+                for (uint32_t ch = 0; ch < channels; ch++) {
+                    float sample = in[(size_t)i * channels + ch];
+                    if (sample != expected(frame, ch, r->salt, r->gain)) {
+                        exact = false;
+                    }
+                    if (sample != 0.0f) {
+                        silent = false;
+                    }
+                }
+
                 if (frame < first_written) {
-                    if (l != 0.0f || rr != 0.0f) r->wrong++;    /* audio where none was sent */
+                    if (!silent) r->wrong++;    /* audio where none was sent */
                     continue;
                 }
+
                 r->checked++;
-                if (l == expected(frame, 0, r->salt, r->gain) &&
-                    rr == expected(frame, 1, r->salt, r->gain)) r->exact++;
-                else if (l == 0.0f && rr == 0.0f) r->silent++;
+                if (exact) r->exact++;
+                else if (silent) r->silent++;
                 else r->wrong++;
             }
         }
