@@ -98,6 +98,7 @@ typedef struct {
     unsigned    buffer;      /* 0: likewise */
     unsigned    reps;
     unsigned    runs;        /* repetitions of the glitch test */
+    unsigned    pair_offset; /* 0: analog 1-2, 2: S/PDIF 3-4 */
     const char* wav;
 
     /*
@@ -460,6 +461,8 @@ typedef struct {
      * into one capture buffer. */
     AudioObjectID play_device, capture_device;
     bool          split;
+    unsigned      output_pair_offset;
+    unsigned      input_pair_offset;
 
     /* First cycle's sample times: the origin of each index space. With one
      * device both are taken on the same callback; with two, each is taken on
@@ -568,27 +571,31 @@ static OSStatus loop_proc(AudioObjectID device, const AudioTimeStamp* now,
         }
         loop->next_out = outputTime->mSampleTime + frames;
 
-        /* Silence every stream channel first. The generated stereo pair goes
-         * into channels 1-2; wider channels remain silent. */
+        /* Silence every stream channel first, then place the generated pair
+         * in either analog 1-2 or S/PDIF 3-4. */
         memset(dst, 0, (size_t)frames * out_ch * sizeof(float));
 
         double position = outputTime->mSampleTime - loop->out_origin;
         if (position >= 0.0) {
             uint64_t at = (uint64_t)(position + 0.5);
+            unsigned pair = loop->output_pair_offset;
+            bool pair_available = pair + CHANNELS <= out_ch;
+
             for (unsigned i = 0; i < frames; i++) {
                 uint64_t p = at + i;
-                if (p < loop->plan_frames) {
-                    dst[(size_t)i * out_ch + 0] =
+                if (pair_available && p < loop->plan_frames) {
+                    dst[(size_t)i * out_ch + pair + 0] =
                         loop->plan[p * CHANNELS + 0];
-                    if (out_ch > 1) {
-                        dst[(size_t)i * out_ch + 1] =
-                            loop->plan[p * CHANNELS + 1];
-                    }
+                    dst[(size_t)i * out_ch + pair + 1] =
+                        loop->plan[p * CHANNELS + 1];
                 }
             }
+
             uint64_t reached = at + frames;
             if (reached > loop->plan_frames) reached = loop->plan_frames;
             atomic_store_explicit(&loop->consumed, reached, memory_order_relaxed);
+
+            if (!pair_available) loop->outside += frames;
         }
     }
 
@@ -611,21 +618,23 @@ static OSStatus loop_proc(AudioObjectID device, const AudioTimeStamp* now,
         double position = inputTime->mSampleTime - loop->in_origin;
         if (position >= 0.0) {
             uint64_t at = (uint64_t)(position + 0.5);
-            if (at + frames <= loop->capture_capacity) {
-                if (in_ch == CHANNELS) {
-                    memcpy(loop->capture + at * CHANNELS, src,
-                           (size_t)frames * CHANNELS * sizeof(float));
-                } else {
-                    float* into = loop->capture + at * CHANNELS;
-                    for (unsigned i = 0; i < frames; i++) {
-                        into[i * CHANNELS + 0] = src[(size_t)i * in_ch + 0];
-                        into[i * CHANNELS + 1] = in_ch > 1 ? src[(size_t)i * in_ch + 1]
-                                                           : src[(size_t)i * in_ch + 0];
-                    }
+            unsigned pair = loop->input_pair_offset;
+            if (at + frames <= loop->capture_capacity &&
+                pair + CHANNELS <= in_ch) {
+                float* into = loop->capture + at * CHANNELS;
+                for (unsigned i = 0; i < frames; i++) {
+                    into[i * CHANNELS + 0] =
+                        src[(size_t)i * in_ch + pair + 0];
+                    into[i * CHANNELS + 1] =
+                        src[(size_t)i * in_ch + pair + 1];
                 }
+
                 uint64_t reached = at + frames;
-                if (reached > atomic_load_explicit(&loop->captured, memory_order_relaxed)) {
-                    atomic_store_explicit(&loop->captured, reached, memory_order_relaxed);
+                if (reached >
+                    atomic_load_explicit(&loop->captured,
+                                         memory_order_relaxed)) {
+                    atomic_store_explicit(&loop->captured, reached,
+                                          memory_order_relaxed);
                 }
             } else {
                 loop->outside += frames;
@@ -943,6 +952,8 @@ static int tone_test(AudioObjectID device, const Options* options, double second
     loop.plan_frames = plan_frames;
     loop.capture = capture;
     loop.capture_capacity = capacity;
+    loop.output_pair_offset = options->pair_offset;
+    loop.input_pair_offset = options->pair_offset;
     loop.play_device = device;
     loop.capture_device = options->split ? options->capture : device;
     loop.split = options->split;
@@ -1113,6 +1124,8 @@ static int latency_test(AudioObjectID device, const Options* options)
     loop.plan_frames = plan_frames;
     loop.capture = capture;
     loop.capture_capacity = capacity;
+    loop.output_pair_offset = options->pair_offset;
+    loop.input_pair_offset = options->pair_offset;
     loop.play_device = device;
     loop.capture_device = options->split ? options->capture : device;
     loop.split = options->split;
@@ -1293,6 +1306,7 @@ static void usage(void)
         "  -b <frames>         set the IO buffer size first\n"
         "  -n <count>          chirps in the latency test         (default 5)\n"
         "  -w <file.wav>       write the captured audio (32-bit float)\n"
+        "  -p <analog|spdif>   test channels 1-2 or 3-4       (default analog)\n"
         "  -i <name|uid>       listen on another interface rather than this one\n"
         "                      (-i M4). Its clock is its own, so phase and drift\n"
         "                      are then measured rather than judged; splices and\n"
@@ -1319,7 +1333,7 @@ int main(int argc, char** argv)
     int opt;
     const char* capture_name = NULL;
     bool no_prime = false;
-    while ((opt = getopt(argc, argv, "s:a:r:b:n:w:i:N:Ph")) != -1) {
+    while ((opt = getopt(argc, argv, "s:a:r:b:n:w:p:i:N:Ph")) != -1) {
         switch (opt) {
             case 's': options.seconds = atof(optarg); break;
             case 'a': level_db = atof(optarg); break;
@@ -1335,6 +1349,17 @@ int main(int argc, char** argv)
                 break;
             }
             case 'w': options.wav = optarg; break;
+            case 'p':
+                if (strcmp(optarg, "analog") == 0) {
+                    options.pair_offset = 0;
+                } else if (strcmp(optarg, "spdif") == 0) {
+                    options.pair_offset = 2;
+                } else {
+                    fprintf(stderr,
+                            "error: pair must be analog or spdif\n");
+                    return 2;
+                }
+                break;
             case 'i': capture_name = optarg; break;
             case 'P': no_prime = true; break;
             case 'N': {
